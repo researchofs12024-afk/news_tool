@@ -1235,13 +1235,19 @@ def _call_gemini(prompt: str, gemini_key: str, model_name: str, max_tokens: int 
 
     thinking_off = True
     last_err = ""
+    transient = False          # 503·타임아웃 등 서버 과부하로 끝났는지
+    # 긴 요청(관련성 판정 배치 등)은 응답이 오래 걸리므로 대기 시간을 늘린다
+    read_timeout = 60 if cap > 1000 else 45
 
     for attempt in range(4):
         try:
-            r = requests.post(url, headers=headers, json=build(thinking_off), timeout=30)
+            r = requests.post(url, headers=headers, json=build(thinking_off),
+                              timeout=(10, read_timeout))
         except Exception as e:
-            last_err = f"{model_name}: 요청 오류 {str(e)[:100]}"
-            time.sleep(1.5)
+            transient = True
+            kind = "응답 시간 초과" if "timed out" in str(e).lower() else "연결 오류"
+            last_err = f"{model_name}: {kind}"
+            time.sleep(min(3 * (2 ** attempt), 20))   # 3 → 6 → 12 → 20초
             continue
 
         if r.status_code == 200:
@@ -1273,16 +1279,20 @@ def _call_gemini(prompt: str, gemini_key: str, model_name: str, max_tokens: int 
             if per_day:
                 return "", (f"{model_name}: 오늘 무료 일일 한도 소진 ({reason}) "
                             f"→ 다른 모델로 전환"), True
+            # 분당 한도: Google이 '0초 후 재시도'를 줄 때가 있어 그대로 따르면
+            # 곧바로 다시 막힌다 → 최소 10초, 시도할수록 길게(10·20·30·40초) 쉰다.
             m = RETRY_DELAY_RE.search(body)
-            delay = min(float(m.group(1)) if m else 8 * (attempt + 1), 60)
-            last_err = (f"{model_name}: 429 {reason} · "
-                        f"{delay:.0f}초 대기 후 재시도 {attempt + 1}/4")
+            suggested = float(m.group(1)) if m else 0.0
+            delay = min(max(suggested, 10 * (attempt + 1)), 60)
+            transient = True   # 재시도를 다 써도 안 풀리면 다른 모델로 전환
+            last_err = f"{model_name}: 429 {reason}"
             time.sleep(delay)
             continue
 
-        if r.status_code in (500, 503):
-            last_err = f"{model_name} HTTP {r.status_code} (일시 오류, 재시도)"
-            time.sleep(2.0)
+        if r.status_code in (500, 502, 503, 504):
+            transient = True
+            last_err = f"{model_name}: 서버 과부하(HTTP {r.status_code})"
+            time.sleep(min(3 * (2 ** attempt), 20))   # 3 → 6 → 12 → 20초
             continue
 
         msg = re.sub(r"\s+", " ", r.text)[:180]
@@ -1294,6 +1304,10 @@ def _call_gemini(prompt: str, gemini_key: str, model_name: str, max_tokens: int 
 
         return "", f"{model_name} HTTP {r.status_code}: {msg}", r.status_code in DEAD_MODEL_CODES
 
+    # 재시도를 다 써도 과부하가 안 풀리면 이번 실행에서는 이 모델을 빼고
+    # 다음 후보 모델로 넘긴다 (일일 한도와 달리 세션에 기록하지 않음)
+    if transient:
+        return "", f"{last_err} → 다른 모델로 전환", True
     return "", last_err or f"{model_name}: 알 수 없는 오류", False
 
 
