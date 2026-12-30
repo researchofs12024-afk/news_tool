@@ -1044,7 +1044,7 @@ PROMPT_LEAK_RE = re.compile(
     r"헤드라인만|요약문만|출력 금지|추측 금지|줄바꿈으로만|거래상대방, 단가|"
     r"예시\(|좋은 예|경제지 기자|최대 2줄|어미|규칙 \d|사용자|요약해야|"
     r"해야 한다|끝낼 것|^조건|^-{2,}|기사 ---|출력 형식|분류 선택지|판단 기준|"
-    r"작성 조건|아래 6개|선택지와|발췌문|지어내지|분류 기준)")
+    r"작성 조건|아래 6개|선택지와|발췌문|지어내지|분류 기준|번호 기사|번호 순서|=== \[)")
 
 # 프롬프트가 35~65자를 요구하므로, 이보다 크게 짧은 줄은 문장 조각으로 간주
 MIN_SUMMARY_LEN = 18
@@ -1396,6 +1396,208 @@ def summarize_one(row_idx, url, title, desc, gemini_key, picker, use_ai):
 
 
 # ══════════════════════════════════════════════════════════════
+# 묶음 요약 (여러 기사를 한 번의 요청으로)
+# ══════════════════════════════════════════════════════════════
+GEMINI_BATCH_PROMPT = """아래 {n}건의 기사를 각각 부동산 업계용 '기사 상단 요약'으로 바꾸고 분류하라.
+기사마다 서로 다른 내용이다. 각 번호의 요약에는 반드시 그 번호 기사의 내용만 써라.
+'(발췌)' 표시가 붙은 항목은 전문이 아니라 짧은 발췌문이므로, 제목과 발췌문에 있는 사실만 써라.
+
+출력 형식(기사 번호 순서대로, 이 형식 외에는 아무것도 쓰지 말 것):
+[1]
+분류: <아래 6개 중 하나>
+요약: <1줄. 한 줄에 안 담기면 줄바꿈 후 2줄까지>
+[2]
+분류: ...
+요약: ...
+
+분류 선택지와 판단 기준:
+- 매입매각: 자산·지분·건물의 매각·매입·인수, 매각주관사 선정, 우선협상자, 딜 클로징
+- 개발계획: 신축·복합개발·착공·준공·인허가·부지확보·설계·기공
+- 이전동향: 사옥·본사 이전, 신규 임차, 입주, 리모델링, 사무실 이동
+- 시장동향: 공실률·임대료·수익률·거래량·가격지수 등 시장 통계와 전망
+- 정책: 정부·국토부·금융당국의 규제, 세제, 법·제도 개정
+- 업계동향: 운용사·증권·보험·건설사의 실적·인사·조직, 펀드·리츠 설정, 그 외
+
+요약 작성 조건:
+각 줄 35~65자. 모든 줄을 명사로 끝낼 것(매각·매입·추진·확정·완료·착수·예정·
+검토·전망·체결 등). '했다/한다/이다/밝혔다' 같은 서술형 어미 금지.
+첫 줄은 주체+대상+규모+행위. 둘째 줄은 기사에 실제로 있는 내용만.
+번호 표시 외의 불릿·따옴표 금지.
+
+좋은 예:
+[1]
+분류: 매입매각
+요약: 현대건설, 여의도 사옥 4500억 규모 매각 완료
+매수자는 이지스자산운용, 평당 3200만원으로 3분기 서울 오피스 최대 거래
+
+{articles}
+--- 출력 ---"""
+
+BATCH_HEAD_RE = re.compile(r"^\s*[*#]*\s*[\[\(【]\s*(\d{1,2})\s*[\]\)】]\s*[*#]*\s*(.*)$")
+_TOKEN_RE = re.compile(r"[가-힣A-Za-z0-9]{2,}")
+
+
+def _parse_batch_output(raw: str, n: int):
+    """'[번호]' 블록별로 잘라 기존 후처리 함수로 정리. 반환: {번호: (분류, 요약, 동사형)}"""
+    blocks, cur = {}, None
+    for line in (raw or "").split("\n"):
+        m = BATCH_HEAD_RE.match(line)
+        if m and 1 <= int(m.group(1)) <= n:
+            cur = int(m.group(1))
+            blocks.setdefault(cur, [])
+            if m.group(2).strip():
+                blocks[cur].append(m.group(2))
+            continue
+        if cur is not None:
+            blocks[cur].append(line)
+    return {k: _postprocess_summary("\n".join(v)) for k, v in blocks.items()}
+
+
+def _summary_matches(summary: str, title: str, text: str) -> bool:
+    """
+    요약이 정말 그 기사 것인지 확인 (묶음 요청에서 번호가 뒤섞이는 사고 방지).
+    요약 속 단어 중 원문(제목+본문)에 등장하는 것이 2개 이상이어야 통과.
+    """
+    src = f"{title} {text[:2500]}"
+    hits = 0
+    for tok in set(_TOKEN_RE.findall(summary or "")):
+        if tok in src or (len(tok) >= 3 and tok[:-1] in src):   # 조사 붙은 형태 허용
+            hits += 1
+            if hits >= 2:
+                return True
+    return False
+
+
+def _call_with_fallback(prompt, gemini_key, picker, max_tokens=0):
+    """사용 가능한 모델을 차례로 시도. 반환: (응답, 에러)"""
+    raw, err = "", None
+    for _ in range(max(len(picker.candidates), 1)):
+        model = picker.current()
+        if not model:
+            break
+        raw, err, dead = _call_gemini(prompt, gemini_key, model, max_tokens=max_tokens)
+        if dead:
+            picker.mark_dead(model, err)
+            continue
+        break
+    return raw, err
+
+
+def summarize_in_batches(rows, gemini_key, picker, batch_size, max_workers, progress=None):
+    """
+    rows: [(idx, 링크, 제목, 네이버발췌)]
+    1) 본문 크롤링은 병렬로 전부 먼저 수행
+    2) AI 요약은 batch_size건씩 묶어 한 번에 요청
+    3) 묶음 응답에서 빠졌거나·형식이 깨졌거나·다른 기사로 보이거나·서술형이 섞인
+       기사만 골라 기존 방식(1건 1요청)으로 재요청
+    반환: ([(idx, 분류, 요약, 언론사, 원문제목, 로그)], 통계)
+    """
+    total = max(len(rows), 1)
+    stats = {"calls": 0, "batch_calls": 0, "single_calls": 0, "ai_items": 0}
+
+    # ── 1) 크롤링 ─────────────────────────────────────────
+    crawled = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as ex:
+        futs = {ex.submit(fetch_article, url): (idx, url, title, desc)
+                for idx, url, title, desc in rows}
+        for n, fut in enumerate(as_completed(futs), start=1):
+            idx, url, title, desc = futs[fut]
+            try:
+                crawled[idx] = (fut.result(), title, desc)
+            except Exception:
+                crawled[idx] = (("", "실패", url, "", ""), title, desc)
+            if progress is not None:
+                progress.progress(0.4 * n / total, text=f"본문 수집 중... ({n}/{len(rows)})")
+
+    results, items = {}, []
+    for idx, ((text, extractor, final_url, press, page_title), title, desc) in crawled.items():
+        if text:
+            items.append(dict(idx=idx, kind="full", content=text, title=title,
+                              press=press, page_title=page_title,
+                              extractor=extractor, final_url=final_url))
+            continue
+        excerpt = TRUNC_RE.sub("", re.sub(r"\s+", " ", str(desc or "")).strip()).strip()
+        if len(excerpt) >= 30:
+            items.append(dict(idx=idx, kind="short", content=excerpt, title=title,
+                              press=press, page_title=page_title,
+                              extractor=extractor, final_url=final_url))
+        else:
+            results[idx] = (idx, "", naver_fallback_summary(excerpt), press, page_title,
+                            f"본문 추출 실패 → {final_url[:70]}")
+    stats["ai_items"] = len(items)
+
+    def success_log(it):
+        return (f"본문 차단({it['final_url'][:45]}) → 네이버 발췌문으로 AI 요약"
+                if it["kind"] == "short" else None)
+
+    # ── 2) 묶음 요청 ───────────────────────────────────────
+    chunks = [items[i:i + batch_size] for i in range(0, len(items), batch_size)]
+    retry = []
+    lock = threading.Lock()
+    done = [0]
+
+    def run_chunk(chunk):
+        parts = []
+        for k, it in enumerate(chunk, start=1):
+            body = it["content"][:600] if it["kind"] == "short" else it["content"][:2000]
+            tag = " (발췌)" if it["kind"] == "short" else ""
+            parts.append(f"=== [{k}] 제목: {it['title'][:120]}{tag}\n{body}")
+        prompt = GEMINI_BATCH_PROMPT.format(n=len(chunk), articles="\n\n".join(parts))
+        raw, _err = _call_with_fallback(prompt, gemini_key, picker,
+                                        max_tokens=min(300 + len(chunk) * 220, 4000))
+        parsed = _parse_batch_output(raw, len(chunk)) if raw else {}
+        ok_list, bad_list = [], []
+        for k, it in enumerate(chunk, start=1):
+            cat, summ, has_verb = parsed.get(k, ("", "", False))
+            if summ and not has_verb and _summary_matches(summ, it["title"], it["content"]):
+                ok_list.append((it, cat, summ))
+            else:
+                bad_list.append(it)
+        return ok_list, bad_list
+
+    with ThreadPoolExecutor(max_workers=min(max_workers, 3)) as ex:
+        for fut in as_completed([ex.submit(run_chunk, c) for c in chunks]):
+            ok_list, bad_list = fut.result()
+            with lock:
+                stats["batch_calls"] += 1
+                for it, cat, summ in ok_list:
+                    results[it["idx"]] = (it["idx"], cat, summ, it["press"],
+                                          it["page_title"], success_log(it))
+                retry.extend(bad_list)
+                done[0] += 1
+            if progress is not None:
+                progress.progress(0.4 + 0.45 * done[0] / max(len(chunks), 1),
+                                  text=f"묶음 요약 중... ({done[0]}/{len(chunks)})")
+
+    # ── 3) 묶음에서 실패한 기사만 개별 재요청 ─────────────────
+    def run_single(it):
+        cat, summ, err = generate_summary_with_gemini(
+            it["content"], gemini_key, picker, title=it["title"],
+            short=(it["kind"] == "short"))
+        if summ:
+            return (it["idx"], cat, summ, it["press"], it["page_title"], success_log(it))
+        if it["kind"] == "short":
+            return (it["idx"], cat, naver_fallback_summary(it["content"]), it["press"],
+                    it["page_title"], f"본문 차단 + AI 실패 → 발췌문 원문 사용 ({err})")
+        return (it["idx"], cat, first_sentence(it["content"]), it["press"],
+                it["page_title"], f"[Gemini실패/{it['extractor']}] {err}")
+
+    if retry:
+        with ThreadPoolExecutor(max_workers=min(max_workers, 3)) as ex:
+            for n, fut in enumerate(as_completed([ex.submit(run_single, it) for it in retry]),
+                                    start=1):
+                r = fut.result()
+                results[r[0]] = r
+                stats["single_calls"] += 1
+                if progress is not None:
+                    progress.progress(0.85 + 0.15 * n / len(retry),
+                                      text=f"누락분 개별 요약 중... ({n}/{len(retry)})")
+
+    stats["calls"] = stats["batch_calls"] + stats["single_calls"]
+    return [results[idx] for idx, *_ in rows if idx in results], stats
+
+
+# ══════════════════════════════════════════════════════════════
 # 엑셀 출력
 # ══════════════════════════════════════════════════════════════
 COL_WIDTHS = {
@@ -1518,6 +1720,10 @@ with st.sidebar:
     st.divider()
     max_workers = st.slider("크롤링 동시 처리 수", 1, 8, 5,
                             help="높을수록 빠르지만 차단 위험 증가")
+    sum_batch = st.slider("요약 묶음 크기 (기사 수)", 1, 10, 5,
+                          help="기사 여러 건을 한 번의 Gemini 요청으로 요약합니다. "
+                               "요청 수가 1/N로 줄어 분당·일일 한도에 덜 걸립니다. "
+                               "1로 두면 기사당 1회 요청(기존 방식).")
 
     st.divider()
     st.write("**카테고리 선택**")
@@ -1892,16 +2098,32 @@ if "collected" in st.session_state and not st.session_state["collected"].empty:
         logs, ok, press_filled, title_fixed, cat_ai, naver_fb, desc_ai = [], 0, 0, 0, 0, 0, 0
         total_n = len(sel_copy)
 
-        with ThreadPoolExecutor(max_workers=max_workers) as ex:
-            futures = [
-                ex.submit(summarize_one, i, str(r.get("링크", "")),
-                          str(r.get("제목", "")), str(r.get("요약초안", "")),
-                          gemini_key, picker, use_ai)
-                for i, r in sel_copy.iterrows() if str(r.get("링크", ""))
-            ]
-            for n, fut in enumerate(as_completed(futures), start=1):
+        job_rows = [(i, str(r.get("링크", "")), str(r.get("제목", "")),
+                     str(r.get("요약초안", "")))
+                    for i, r in sel_copy.iterrows() if str(r.get("링크", ""))]
+
+        batch_stats = None
+        if use_ai and sum_batch > 1:
+            # 여러 기사를 한 번에 요약 (요청 수 절감)
+            results, batch_stats = summarize_in_batches(
+                job_rows, gemini_key, picker, sum_batch, max_workers, prog)
+        else:
+            # 기사 1건당 1회 요청 (기존 방식)
+            results = []
+            with ThreadPoolExecutor(max_workers=max_workers) as ex:
+                futures = [ex.submit(summarize_one, i, u, t, d, gemini_key, picker, use_ai)
+                           for i, u, t, d in job_rows]
+                for n, fut in enumerate(as_completed(futures), start=1):
+                    try:
+                        results.append(fut.result())
+                    except Exception as e:
+                        logs.append(f"워커 오류: {str(e)[:100]}")
+                    prog.progress(n / max(total_n, 1), text=f"처리 중... ({n}/{total_n})")
+
+        if True:
+            for res in results:
                 try:
-                    idx, category, summary, press, page_title, log = fut.result()
+                    idx, category, summary, press, page_title, log = res
                     if summary:
                         sel_copy.loc[idx, "요약"] = summary
                         if log is None:
@@ -1934,9 +2156,14 @@ if "collected" in st.session_state and not st.session_state["collected"].empty:
                             desc_ai += 1
                         logs.append(log)
                 except Exception as e:
-                    logs.append(f"워커 오류: {str(e)[:100]}")
-                prog.progress(n / max(total_n, 1), text=f"처리 중... ({n}/{total_n})")
+                    logs.append(f"결과 처리 오류: {str(e)[:100]}")
         prog.empty()
+
+        if batch_stats:
+            st.caption(
+                f"Gemini 요청 {batch_stats['calls']}회 "
+                f"(묶음 {batch_stats['batch_calls']}회 + 개별 재요청 {batch_stats['single_calls']}회) "
+                f"· 기사 {batch_stats['ai_items']}건을 {sum_batch}건씩 묶음 처리")
 
         # 한도 소진 모델을 세션에 기억해 다음 실행에서 건너뛴다
         if picker is not None and picker.dead:
